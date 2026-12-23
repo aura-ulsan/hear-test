@@ -134,7 +134,7 @@ function stateOf(b) {
   if (!here) return awake[b.id] ? 'awake' : 'hidden';
   const dm = dist([here.lat, here.lng], pos(b));
   if (awake[b.id]) return 'awake';
-  if (dm <= R_WAKE + Math.min(here.acc || 0, 20)) return 'sleep';
+  if (dm <= R_WAKE + Math.min(here.acc || 0, 20) && here.acc <= ACC_OK) return 'sleep';
   if (dm <= R_SEE) return 'silhouette';
   if (dm <= R_SENSE) return 'sense';
   return 'hidden';
@@ -167,7 +167,7 @@ function render() {
     markers[b.id] = mk;
   });
   DATA.forEach(b => { const s = stateOf(b); if (s === 'sleep') near++; });
-  $('#near').textContent = here ? (near ? `깨울 수 있는 존재 ${near}` : '주변을 걸어 보세요') : '위치를 찾는 중…';
+  $('#near').textContent = !here ? '위치를 찾는 중…' : here.acc > ACC_OK ? '위치를 맞추는 중…' : (near ? `깨울 수 있는 존재 ${near}` : '주변을 걸어 보세요');
   $('#count').textContent = `${Object.keys(awake).length} / ${DATA.length}`;
 }
 
@@ -176,28 +176,65 @@ const inside = {}; const seenSpot = {};
 let gpsN = 0, gpsLast = 0;
 function setHere(lat, lng, acc, manual) {
   if (!manual) { gpsN++; gpsLast = Date.now(); }
+  const firstGood = !meMarker || (here && here.acc > ACC_OK && acc <= ACC_OK);
   here = { lat, lng, acc };
   if (!meMarker) {
     meMarker = L.marker([lat, lng], { icon: L.divIcon({ className: '', html: '<div class="me"></div>', iconSize: [22, 22], iconAnchor: [11, 11] }), zIndexOffset: 2000 }).addTo(map);
     meCircle = L.circle([lat, lng], { radius: acc, color: '#4F7DF3', weight: 1, fillOpacity: .08 }).addTo(map);
     map.setView([lat, lng], 17);
-  } else { meMarker.setLatLng([lat, lng]); meCircle.setLatLng([lat, lng]).setRadius(acc); if (following && !manual) map.panTo([lat, lng]); }
-  $('#acc').textContent = manual ? '가상 위치' : `±${Math.round(acc)}m`;
-  $('#acc').classList.toggle('bad', !manual && acc > 30);
+  } else { meMarker.setLatLng([lat, lng]); meCircle.setLatLng([lat, lng]).setRadius(acc); if (following && (!manual || firstGood)) map.panTo([lat, lng]); }
+  if (manual) { $('#acc').textContent = '가상 위치'; $('#acc').classList.remove('bad'); } else updAcc();
   checkProximity();
   render();
 }
+/* 칼만 필터: 튀는 값을 누르고, 정확도가 좋은 값에 더 무게를 둠 */
+const KF = { lat: null, lng: null, v: 0, t: 0, raw: null, minAcc: Infinity, badSince: 0, tipped: false };
+const ACC_OK = 50;      // 이보다 흐린 위치는 알림·깨우기 판단에 쓰지 않음
+const Q = 2.0;          // 걷는 속도 반영 (m²/초)
+function onFix(p) {
+  const c = p.coords, acc = Math.max(c.accuracy, 3), now = p.timestamp || Date.now();
+  KF.raw = { lat: c.latitude, lng: c.longitude, acc: c.accuracy };
+  KF.minAcc = Math.min(KF.minAcc, c.accuracy);
+  if (c.accuracy > 150 && KF.lat != null) { gpsN++; gpsLast = Date.now(); hintBad(c.accuracy); updAcc(); return; } // 너무 흐린 값은 버림
+  if (KF.lat == null) { KF.lat = c.latitude; KF.lng = c.longitude; KF.v = acc * acc; KF.t = now; }
+  else {
+    const dt = Math.max(0, (now - KF.t) / 1000); KF.t = now;
+    KF.v += dt * Q;
+    const k = KF.v / (KF.v + acc * acc);
+    KF.lat += k * (c.latitude - KF.lat); KF.lng += k * (c.longitude - KF.lng);
+    KF.v = (1 - k) * KF.v;
+  }
+  hintBad(c.accuracy);
+  setHere(KF.lat, KF.lng, Math.max(Math.sqrt(KF.v), c.accuracy * 0.5, 3), false); // 지나친 자신감 방지
+}
+function hintBad(acc) {
+  if (acc <= ACC_OK) { KF.badSince = 0; return; }
+  if (!KF.badSince) KF.badSince = Date.now();
+  if (!KF.tipped && Date.now() - KF.badSince > 20000) {
+    KF.tipped = true;
+    toast("위치가 흐려요 (±" + Math.round(acc) + "m). 실외로 나가거나, 휴대폰 설정에서 이 브라우저의 '정확한 위치'를 켜 주세요.");
+  }
+}
+function updAcc() {
+  if (!here) return;
+  const e = $('#acc');
+  e.textContent = here.acc > ACC_OK ? `맞추는 중 ±${Math.round(here.acc)}m` : `±${Math.round(here.acc)}m`;
+  e.classList.toggle('bad', here.acc > ACC_OK);
+}
 function startGeo() {
   if (!navigator.geolocation) { toast('이 기기에서는 위치를 쓸 수 없어요. 설정에서 가상 위치를 켜 보세요.'); return; }
-  navigator.geolocation.watchPosition(p => { if (!virtualMode) setHere(p.coords.latitude, p.coords.longitude, p.coords.accuracy, false); },
+  navigator.geolocation.watchPosition(p => { if (!virtualMode) onFix(p); },
     err => toast('위치를 받을 수 없어요 (' + err.message + '). https 주소인지, 위치 권한을 확인해 주세요.'),
-    { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
 }
+const inCnt = {};
 function checkProximity() {
+  if (here.acc > ACC_OK) return;
   DATA.forEach(b => {
     const dm = dist([here.lat, here.lng], pos(b));
     const inW = dm <= R_WAKE + Math.min(here.acc || 0, 20);
-    if (inW && !inside[b.id]) {
+    inCnt[b.id] = inW ? (inCnt[b.id] || 0) + 1 : 0;
+    if (inW && !inside[b.id] && (inCnt[b.id] >= 2 || virtualMode)) {
       inside[b.id] = true;
       if (!awake[b.id]) callOut(b);
     } else if (!inW && dm > R_WAKE + 20) inside[b.id] = false;
@@ -390,7 +427,7 @@ function addLog(b, kind, result, memo, photo) {
   const p = b ? pos(b) : null;
   logs.push({
     time: new Date().toLocaleString('sv-SE').replace(' ', ' '), id: b ? b.id : '', name: b ? b.name : '', spot: b ? b.spot : '', work: b ? b.work : '',
-    kind, result, memo: memo || '', lat: here ? +here.lat.toFixed(6) : '', lng: here ? +here.lng.toFixed(6) : '', acc: here ? Math.round(here.acc) : '',
+    kind, result, memo: memo || '', lat: here ? +here.lat.toFixed(6) : '', lng: here ? +here.lng.toFixed(6) : '', acc: here ? Math.round(here.acc) : '', rawAcc: KF.raw ? Math.round(KF.raw.acc) : '',
     dataLat: b ? b.dlat : '', dataLng: b ? b.dlng : '', dist: b && here ? Math.round(dist([here.lat, here.lng], [b.dlat, b.dlng])) : '',
     photo: photo || '', virtual: virtualMode ? 'Y' : ''
   });
@@ -442,7 +479,7 @@ function openLogs() {
     <button class="btn wide" id="ex">내보내기 (기록 + 사진 ZIP)</button><button class="btn ghost wide" id="exc">기록만 CSV로 받기</button></div>`);
   $('#ex').onclick = exportZip; $('#exc').onclick = () => download(new Blob([csv()], { type: 'text/csv' }), fname('csv'));
 }
-const COLS = [['time', '시각'], ['id', 'ID'], ['name', '존재'], ['spot', '거점'], ['work', '대상'], ['kind', '종류'], ['result', '결과'], ['memo', '메모'], ['lat', '위도'], ['lng', '경도'], ['acc', '정확도(m)'], ['dataLat', '자료 위도'], ['dataLng', '자료 경도'], ['dist', '자료 좌표와 거리(m)'], ['photo', '사진 파일'], ['virtual', '가상 위치']];
+const COLS = [['time', '시각'], ['id', 'ID'], ['name', '존재'], ['spot', '거점'], ['work', '대상'], ['kind', '종류'], ['result', '결과'], ['memo', '메모'], ['lat', '위도'], ['lng', '경도'], ['acc', '보정 정확도(m)'], ['rawAcc', '원래 정확도(m)'], ['dataLat', '자료 위도'], ['dataLng', '자료 경도'], ['dist', '자료 좌표와 거리(m)'], ['photo', '사진 파일'], ['virtual', '가상 위치']];
 function csv() {
   const esc = v => `"${String(v).replace(/"/g, '""')}"`;
   return '\ufeff' + [COLS.map(c => c[1]).join(','), ...logs.map(l => COLS.map(c => esc(l[c[0]] ?? '')).join(','))].join('\r\n');
@@ -529,8 +566,9 @@ function openCheck() {
   const gT = setInterval(() => {
     if (!here || !gpsN) { A('gps', navigator.geolocation ? '응답 대기' : '지원 안 함', navigator.geolocation ? null : false); return; }
     const age = Math.round((Date.now() - gpsLast) / 1000);
-    $('#gpsv').innerHTML = `위도 ${here.lat.toFixed(6)}<br>경도 ${here.lng.toFixed(6)}<br>정확도 ±${Math.round(here.acc)}m · 갱신 ${gpsN}회 · ${age}초 전`;
-    A('gps', here.acc <= 30 ? `±${Math.round(here.acc)}m 양호` : `±${Math.round(here.acc)}m 흐림`, here.acc <= 30);
+    const rw = KF.raw;
+    $('#gpsv').innerHTML = `보정 위치 ${here.lat.toFixed(6)}, ${here.lng.toFixed(6)}<br>보정 정확도 ±${Math.round(here.acc)}m<br>원래 값 ±${rw ? Math.round(rw.acc) : '-'}m · 가장 좋았던 값 ±${isFinite(KF.minAcc) ? Math.round(KF.minAcc) : '-'}m<br>갱신 ${gpsN}회 · ${age}초 전`;
+    A('gps', here.acc <= 10 ? `±${Math.round(here.acc)}m 좋음` : here.acc <= ACC_OK ? `±${Math.round(here.acc)}m 쓸 만함` : `±${Math.round(here.acc)}m 흐림`, here.acc <= ACC_OK);
   }, 1000);
   // 움직임
   $('#b_motion').innerHTML = '<div class="mono" id="mv">휴대폰을 돌려 보세요</div><canvas id="mcv" width="240" height="160"></canvas><div class="small">세워 들고 왼쪽·오른쪽·위·아래로 돌렸을 때 빛이 같은 쪽으로 가면 정상. 반대면 설정의 방향 뒤집기.</div><button class="btn ghost" id="mc0">가운데로</button>';
