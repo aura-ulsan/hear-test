@@ -221,11 +221,28 @@ function updAcc() {
   e.textContent = here.acc > ACC_OK ? `맞추는 중 ±${Math.round(here.acc)}m` : `±${Math.round(here.acc)}m`;
   e.classList.toggle('bad', here.acc > ACC_OK);
 }
+let watchHi = null, watchLo = null, geoTipShown = {};
+function geoErr(err) {
+  const tip = {
+    1: "위치 권한이 꺼져 있어요. 주소창 왼쪽 아이콘 → 권한 → 위치를 '허용'으로 바꾼 뒤 새로고침해 주세요.",
+    2: "휴대폰의 위치(GPS)가 꺼져 있거나 위치를 잡을 수 없어요. 빠른 설정에서 '위치'를 켜 주세요.",
+    3: "실내라 GPS가 늦게 잡혀요. 계속 찾는 중이니 창가나 실외로 나가 보세요."
+  }[err.code] || ('위치 오류: ' + err.message);
+  if (!geoTipShown[err.code]) { geoTipShown[err.code] = true; toast(tip); }
+  if (err.code === 3) restartHi();          // 시간 초과는 멈추지 않고 다시 찾기
+}
+function restartHi() {
+  if (watchHi != null) navigator.geolocation.clearWatch(watchHi);
+  watchHi = navigator.geolocation.watchPosition(p => { if (!virtualMode) { onFix(p); if (p.coords.accuracy <= ACC_OK && watchLo != null) { navigator.geolocation.clearWatch(watchLo); watchLo = null; } } },
+    geoErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 45000 });
+}
 function startGeo() {
   if (!navigator.geolocation) { toast('이 기기에서는 위치를 쓸 수 없어요. 설정에서 가상 위치를 켜 보세요.'); return; }
-  navigator.geolocation.watchPosition(p => { if (!virtualMode) onFix(p); },
-    err => toast('위치를 받을 수 없어요 (' + err.message + '). https 주소인지, 위치 권한을 확인해 주세요.'),
-    { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  // 1) 대략 위치를 빨리: 와이파이·기지국 기반, 예전 위치도 허용
+  navigator.geolocation.getCurrentPosition(p => { if (!virtualMode && !here) onFix(p); }, () => {}, { enableHighAccuracy: false, maximumAge: 600000, timeout: 10000 });
+  watchLo = navigator.geolocation.watchPosition(p => { if (!virtualMode) onFix(p); }, () => {}, { enableHighAccuracy: false, maximumAge: 30000, timeout: 60000 });
+  // 2) 정밀 위치: GPS, 잡히면 대략 위치는 끔
+  restartHi();
 }
 const inCnt = {};
 function checkProximity() {
